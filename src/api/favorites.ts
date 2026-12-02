@@ -2,7 +2,7 @@
 // Избранное пользователей — личный файл в папке пользователя:
 // public/users/<email_folder>/favorites.json
 import { QUEUE_FILE, GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH } from './constants'
-import { fetchGitHubFile, safeUpdateGitHubFile, getHeaders } from './client'
+import { fetchGitHubFile, safeUpdateGitHubFile, updateGitHubFile, getHeaders } from './client'
 import { emailToFolderName } from './audio'
 
 // 📁 Путь к файлу избранного конкретного пользователя
@@ -26,23 +26,67 @@ export const listUserFavoritesFiles = async (): Promise<string[]> => {
   } catch { return [] }
 }
 
-// 🗑️ Удалить ID слова из ВСЕХ файлов избранного пользователей
-// (вызывается при удалении слова из словаря)
-export const removeWordFromAllFavorites = async (wordId: string | number) => {
+// 🗑️ Удалить ID слова из файлов избранного пользователей
+// (вызывается при удалении слова из словаря).
+// userEmail задан → чистим только файл этого пользователя (личное слово),
+// иначе — все файлы (админ удалил слово из общего словаря).
+const removeWordFromFavoritesNow = async (
+  wordId: string | number,
+  userEmail: string | null = null
+) => {
   const idStr = String(wordId)
-  const files = await listUserFavoritesFiles()
-  for (const fileName of files) {
+  const files = userEmail
+    ? [getFavoritesFileNameForEmail(userEmail)].filter((f): f is string => Boolean(f))
+    : await listUserFavoritesFiles()
+
+  // Читаем/обновляем файлы небольшими пачками: последовательный обход десятков
+  // файлов избранного растягивал очистку на минуты.
+  const CONCURRENCY = 4
+  let cursor = 0
+
+  const cleanFile = async (fileName: string) => {
     try {
-      const { data, sha } = await fetchGitHubFile(fileName)
-      if (!sha || !Array.isArray(data)) continue
+      const { data, sha, encrypted } = await fetchGitHubFile(fileName)
+      if (!sha || !Array.isArray(data)) return
       const normalized = data.map(String)
-      if (normalized.includes(idStr)) {
-        await safeUpdateGitHubFile(fileName, normalized.filter(f => f !== idStr), sha)
-      }
+      if (!normalized.includes(idStr)) return
+      // Одно чтение + одна запись: safeUpdateGitHubFile дополнительно читал
+      // файл для бэкапа и верификации, хотя формат уже известен из чтения.
+      await updateGitHubFile(
+        fileName,
+        normalized.filter(f => f !== idStr),
+        sha,
+        { encrypted: encrypted ?? true, pretty: false }
+      )
     } catch (e) {
       console.error(`Failed to remove word from ${fileName}:`, e)
     }
   }
+
+  const workers = Array.from(
+    { length: Math.min(CONCURRENCY, files.length) },
+    async () => {
+      while (cursor < files.length) {
+        const fileName = files[cursor++]
+        await cleanFile(fileName)
+      }
+    }
+  )
+  await Promise.all(workers)
+}
+
+// Очистки запускаются в фоне после удаления карточки и могут пересекаться.
+// Выполняем их строго по одной: иначе два параллельных обновления одного
+// favorites.json получают 409 и могут вернуть уже удалённый id.
+let favoritesCleanupTail: Promise<void> = Promise.resolve()
+
+export const removeWordFromAllFavorites = (
+  wordId: string | number,
+  userEmail: string | null = null
+): Promise<void> => {
+  const run = favoritesCleanupTail.then(() => removeWordFromFavoritesNow(wordId, userEmail))
+  favoritesCleanupTail = run.catch(() => {})
+  return run
 }
 
 export const getFavoritesForUser = async (userEmail) => {

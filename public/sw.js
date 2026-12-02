@@ -110,13 +110,23 @@ const SECTION_IMAGES = [
 // редиректах, 404 и 206 Partial Content (аудио с Range-запросами).
 // Поэтому качаем fetch'ем и сохраняем только полноценный ответ 200,
 // не-редирект и same-origin. Ошибки глушим — прекеш не должен ронять SW.
+// URL, которые уже не удалось скачать в этой сессии SW. Без этого списка
+// каждый прогрев (а он запускается после любого сохранения словаря) заново
+// дёргал тысячи отсутствующих аудиофайлов и надолго занимал канал.
+const failedPrecacheUrls = new Set()
+
 const cacheOne = async (cache, url) => {
+  if (failedPrecacheUrls.has(url)) return false
   try {
     const res = await fetch(url, { credentials: 'same-origin' })
-    if (!res || !res.ok || res.status !== 200 || res.redirected) return false
+    if (!res || !res.ok || res.status !== 200 || res.redirected) {
+      failedPrecacheUrls.add(url)
+      return false
+    }
     await cache.put(url, res.clone())
     return true
   } catch {
+    failedPrecacheUrls.add(url)
     return false
   }
 }
@@ -163,7 +173,8 @@ self.addEventListener('message', (event) => {
     return
   }
   if (event.data && event.data.type === 'PRECACHE_URLS' && Array.isArray(event.data.urls)) {
-    const urls = event.data.urls.filter((u) => {
+    // Дедупликация: в словаре одно и то же аудио может встречаться много раз.
+    const urls = [...new Set(event.data.urls)].filter((u) => {
       try { return new URL(u).origin === self.location.origin } catch { return false }
     })
     if (urls.length) {

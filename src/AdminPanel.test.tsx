@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
 import AdminPanel from './AdminPanel'
-import { getDictionary, getCategories, addWord, updateWord, getRunes, updateRune, deleteImageFile } from './githubApi'
+import { getDictionary, getCategories, addWord, updateWord, deleteWord, getRunes, updateRune, deleteImageFile } from './githubApi'
 
 // ── Моки: панель не должна ходить в сеть и в кэши ────────────────────────────
 vi.mock('./githubApi', () => {
@@ -127,6 +127,48 @@ describe('AdminPanel: активная вкладка и restricted-пользо
     expect(await screen.findByRole('button', { name: /Пользователи/ })).toBeInTheDocument()
     expect(await screen.findByRole('heading', { name: /Пользователи \(/ })).toBeInTheDocument()
     expect(localStorage.getItem('admin_active_tab')).toBe('users')
+  })
+})
+
+// 🗑 Удаление карточки: локальное состояние обновляется сразу, полный словарь
+// (1,3 МБ) повторно не скачивается — иначе на 3699 карточках удаление зависало.
+describe('AdminPanel: удаление карточки', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    localStorage.setItem('adminUser', JSON.stringify({ email: 'admin@example.com', role: 'admin' }))
+    vi.mocked(getDictionary).mockResolvedValue({
+      data: [
+        { id: '1', word: 'а', translation: 'a' },
+        { id: '2', word: 'б', translation: 'b' },
+      ],
+      sha: null,
+      ok: true,
+      exists: true,
+    } as never)
+    vi.mocked(deleteWord).mockClear()
+    vi.mocked(getDictionary).mockClear()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(getDictionary).mockResolvedValue({ data: [], sha: null, ok: true, exists: true } as never)
+  })
+
+  it('убирает карточку локально и не перезагружает весь словарь', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const { container } = render(
+      <AdminPanel currentUser={null} onAdminLogin={vi.fn()} onAdminLogout={vi.fn()} />,
+    )
+
+    await waitFor(() => expect(container.querySelectorAll('.word-item')).toHaveLength(2))
+    const dictionaryLoadsBefore = vi.mocked(getDictionary).mock.calls.length
+
+    fireEvent.click(container.querySelector('.word-item .delete-btn') as HTMLElement)
+
+    await waitFor(() => expect(deleteWord).toHaveBeenCalledWith('1', expect.objectContaining({ role: 'admin' })))
+    await waitFor(() => expect(container.querySelectorAll('.word-item')).toHaveLength(1))
+    expect(vi.mocked(getDictionary).mock.calls.length).toBe(dictionaryLoadsBefore)
+    expect(confirmSpy).toHaveBeenCalled()
   })
 })
 

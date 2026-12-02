@@ -26,7 +26,8 @@ vi.mock('./offline', () => ({
   cacheDictionaryForOffline: vi.fn(),
 }))
 
-import { getDictionary, removeCategoryFromAllWords, addWord, updateWord, moveWordUp } from './dictionary'
+import { removeWordFromAllFavorites } from './favorites'
+import { getDictionary, removeCategoryFromAllWords, addWord, updateWord, deleteWord, moveWordUp } from './dictionary'
 
 const USER_FILE = 'public/users/user_x.ru/dictionary.json'
 const WORDS = [
@@ -161,5 +162,26 @@ describe('запись словаря без лишних чтений', () => {
     expect(h.updateGitHubFile).toHaveBeenCalledTimes(1)
     const arr = h.updateGitHubFile.mock.calls[0][1] as any[]
     expect(arr.map(w => w.id)).toEqual(['1', '3', '2'])
+  })
+
+  it('deleteWord не ждёт очистку избранного', async () => {
+    let finishFavorites: (() => void) | undefined
+    vi.mocked(removeWordFromAllFavorites).mockImplementationOnce(
+      () => new Promise<void>((resolve) => { finishFavorites = resolve })
+    )
+
+    const removed = await deleteWord('2', admin)
+
+    expect(removed).toMatchObject({ id: '2' })
+    expect(h.fetchGitHubFile).toHaveBeenCalledTimes(1)
+    expect(h.updateGitHubFile).toHaveBeenCalledTimes(1)
+    expect(removeWordFromAllFavorites).toHaveBeenCalledWith('2', null)
+    finishFavorites?.()
+  })
+
+  it('deleteWord пользователя чистит только его избранное', async () => {
+    await deleteWord('2', { role: 'user', email: 'user@x.ru' })
+
+    expect(removeWordFromAllFavorites).toHaveBeenCalledWith('2', 'user@x.ru')
   })
 })

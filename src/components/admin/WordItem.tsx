@@ -6,15 +6,20 @@ import { highlightSearch as highlight } from '../../utils/highlightSearch'
 
 type WordItemProps = {
   word: any
-  idx: number
+  /** Номер в отфильтрованном списке. Необязателен: визуальный номер рисует
+   *  CSS-счётчик, а позицию карточка запрашивает через getPosition. */
+  idx?: number
   canEdit: boolean
   isFirst: boolean
   isLast: boolean
-  // positionValue и onPositionChange оставлены для совместимости со старыми
-  // вызывающими; AdminPanel теперь использует actualIndex и локальное поле.
+  // positionValue, actualIndex и onPositionChange оставлены для совместимости
+  // со старыми вызывающими; AdminPanel передаёт getPosition.
   positionValue?: number | string
   actualIndex?: number
-  wordsLength: number
+  wordsLength?: number
+  /** Актуальная позиция карточки: читается по требованию, чтобы удаление
+   *  соседней карточки не перерисовывало весь список. */
+  getPosition?: (id: any) => number
   categories: any[]
   /** Устоявшийся поисковый запрос: совпадения подсвечиваются в тексте карточки. */
   searchTerm?: string
@@ -39,6 +44,7 @@ function WordItem({
   positionValue,
   actualIndex,
   wordsLength,
+  getPosition,
   categories,
   searchTerm,
   onMoveToTop,
@@ -54,9 +60,16 @@ function WordItem({
 }: WordItemProps) {
   // Номер позиции живёт внутри карточки: раньше он хранился в состоянии
   // AdminPanel, и ввод цифры перерисовывал все 900+ карточек сразу.
-  const defaultPosition = actualIndex != null ? actualIndex + 1 : (positionValue ?? idx + 1)
+  const defaultPosition = getPosition
+    ? getPosition(word.id)
+    : (actualIndex != null ? actualIndex + 1 : (positionValue ?? (idx ?? 0) + 1))
   const [localPosition, setLocalPosition] = useState(String(defaultPosition))
   useEffect(() => { setLocalPosition(String(defaultPosition)) }, [defaultPosition])
+  // Позиция могла сдвинуться после удаления/перемещения соседней карточки.
+  // Обновляем поле при фокусе, не перерисовывая весь список заранее.
+  const syncPosition = () => {
+    if (getPosition) setLocalPosition(String(getPosition(word.id)))
+  }
 
   // Подписи категорий: значения резолвятся по справочнику, id удалённой
   // категории скрывается — он не должен отображаться цифрами
@@ -66,7 +79,7 @@ function WordItem({
 
   return (
     <div key={word.id} className={`word-item align-${word.textAlign || 'center'}`}>
-      <span className="word-number">{idx + 1}.</span>
+      <span className="word-number" aria-hidden="true" />
       <div className="word-content">
         <div className="word-row">
           <h4 className="word-title">{highlight(word.word, searchTerm)}</h4>
@@ -110,6 +123,7 @@ function WordItem({
               max={wordsLength}
               className="word-position-input"
               value={localPosition}
+              onFocus={syncPosition}
               onChange={(e) => {
                 setLocalPosition(e.target.value)
                 onPositionChange?.(word.id, e.target.value)

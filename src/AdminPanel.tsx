@@ -496,10 +496,14 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
   }, [])
 
   const applyLocalDelete = useCallback((id) => {
-    setWords(prev => {
-      const idx = findWordIndexById(prev, id)
-      if (idx === -1) return prev
-      return prev.filter((_, i) => i !== idx)
+    // Перерисовка 3699 карточек — тяжёлая операция. Transition позволяет React
+    // прерывать её между компонентами, поэтому интерфейс не «зависает».
+    startTransition(() => {
+      setWords(prev => {
+        const idx = findWordIndexById(prev, id)
+        if (idx === -1) return prev
+        return prev.filter((_, i) => i !== idx)
+      })
     })
   }, [])
 
@@ -715,6 +719,16 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
     const raf = window.requestAnimationFrame(() => scrollWordsToEdge(edge))
     return () => window.cancelAnimationFrame(raf)
   }, [visibleFromEnd, visibleWordsLimit, filteredWords.length, scrollWordsToEdge])
+
+  // Актуальная позиция карточки по требованию. Ref обновляем во время рендера,
+  // чтобы к моменту отрисовки дочерних карточек он уже содержал свежую карту,
+  // а стабильная функция не ломала memo у всех карточек при каждом изменении.
+  const wordIndexMapRef = useRef(wordIndexMap)
+  wordIndexMapRef.current = wordIndexMap
+  const getWordPosition = useCallback((id) => {
+    const idx = wordIndexMapRef.current.get(id)
+    return idx == null ? 0 : idx + 1
+  }, [])
 
   const filteredUsers = useMemo(() => {
     const term = userSearchTerm.trim().toLowerCase()
@@ -1094,14 +1108,20 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
       try {
         await deleteWord(id, activeUser)
         applyLocalDelete(id)
+        // Инвалидируем возможный фоновый рефреш, начатый до удаления, чтобы
+        // он не вернул удалённую карточку в список.
+        ++wordsRefreshSeqRef.current
         showMessage('✅ Карточка удалена')
-        void refreshWordsAfterWrite()
+        // Полную перезагрузку словаря после удаления не делаем: локальный
+        // список уже обновлён, а лишнее чтение 1,3 МБ + перерисовка всех 3699
+        // карточек + повторный прогрев тысяч аудиофайлов растягивали удаление
+        // на минуты. Следующая загрузка страницы сверяет данные с сервером.
       } catch (err) {
         setError('Ошибка удаления: ' + err.message)
         showMessage('❌ ' + err.message, 'error')
       }
     }
-  }, [activeUser, isRestrictedUser, applyLocalDelete, refreshWordsAfterWrite, showMessage, setError])
+  }, [activeUser, isRestrictedUser, applyLocalDelete, showMessage, setError])
 
   const handleMoveWordUp = useCallback(async (id) => {
     try {
@@ -1152,19 +1172,23 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
     }
   }, [activeUser, applyLocalMove, refreshWordsAfterWrite, showMessage, setError, words.length])
 
+  // Начало видимой порции. Нужно и для среза списка, и для CSS-счётчика,
+  // чтобы номера карточек не начинались с 1 при показе с конца словаря.
+  const wordsVisibleStart = useMemo(
+    () => (visibleFromEnd ? Math.max(0, filteredWords.length - visibleWordsLimit) : 0),
+    [visibleFromEnd, filteredWords.length, visibleWordsLimit]
+  )
+
   // Мемоизация сетки карточек: перерисовываем карточки только когда меняются сами данные,
   // а не при вводе символов в любом поле формы (иначе 900+ карточек перерисовываются на каждое нажатие)
   const wordsGrid = useMemo(() => {
     if (!(filteredWords.length > 0)) {
       return <div className="no-results">{committedSearch ? 'Ничего не найдено' : 'Словарь пуст'}</div>
     }
-    const visibleStart = visibleFromEnd
-      ? Math.max(0, filteredWords.length - visibleWordsLimit)
-      : 0
+    const visibleStart = wordsVisibleStart
     const visibleWords = filteredWords.slice(visibleStart, visibleStart + visibleWordsLimit)
     const hiddenCount = filteredWords.length - visibleWords.length
-    const cards = visibleWords.map((word, i) => {
-      const idx = visibleStart + i
+    const cards = visibleWords.map((word) => {
       const isAdmin = activeUser?.role === 'admin'
       const isOwner = activeUser?.role === 'user' && String(activeUser.email).toLowerCase() === String(word.createdBy || '').toLowerCase()
       // В пользовательском режиме все видимые слова — его личный словарь, поэтому редактирование доступно всегда
@@ -1176,12 +1200,10 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
         <WordItem
           key={word.id}
           word={word}
-          idx={idx}
           canEdit={canEdit}
           isFirst={isFirst}
           isLast={isLast}
-          actualIndex={actualIdx}
-          wordsLength={words.length}
+          getPosition={getWordPosition}
           categories={categories}
           searchTerm={committedSearch}
           onMoveToTop={handleMoveWordToTop}
@@ -1224,7 +1246,7 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
       )
     }
     return cards
-  }, [filteredWords, visibleWordsLimit, visibleFromEnd, committedSearch, categories, words, wordIndexMap, isRestrictedUser, activeUser, handleMoveWordToTop, handleMoveWordUp, handleMoveWordDown, handleMoveWordToBottom, handleMoveWordToPosition, handleEdit, handleDelete, playAudioFile, scrollWordsToTop, goToFirstWord, goToLastWord])
+  }, [filteredWords, wordsVisibleStart, visibleWordsLimit, visibleFromEnd, committedSearch, categories, words, wordIndexMap, getWordPosition, isRestrictedUser, activeUser, handleMoveWordToTop, handleMoveWordUp, handleMoveWordDown, handleMoveWordToBottom, handleMoveWordToPosition, handleEdit, handleDelete, playAudioFile, scrollWordsToTop, goToFirstWord, goToLastWord])
 
   // Categories handlers
   const handleCategorySubmit = async (e) => {
@@ -1755,7 +1777,10 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
           {activeTab === 'dictionary' && (
             <>
               {loading && !editingId && <div className="loading">Загрузка...</div>}
-              <div className="words-grid">{wordsGrid}</div>
+              <div
+                className="words-grid"
+                style={{ counterReset: `word-item ${wordsVisibleStart}` }}
+              >{wordsGrid}</div>
             </>
           )}
         </div>

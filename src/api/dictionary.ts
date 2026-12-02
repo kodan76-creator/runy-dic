@@ -328,7 +328,7 @@ export const updateWord = async (id, updatedData, user = null) => {
   return value ?? { id, ...updatedData }
 }
 
-export const deleteWord = async (id, user = null) => {
+export const deleteWord = async (id, user: any = null) => {
   const fileName = getWriteFileName(user)
 
   // 🌐 Оффлайн: применяем к кэшу + ставим в очередь на синхронизацию
@@ -354,12 +354,17 @@ export const deleteWord = async (id, user = null) => {
     return { next, changed: true, value: removed }
   })
 
-  // Удалить ID из всех личных файлов избранного пользователей
-  try {
-    await removeWordFromAllFavorites(id)
-  } catch (e) {
+  // 🧹 Чистим избранное в фоне: это не часть самой операции удаления карточки.
+  // Раньше ожидание обхода файлов избранного всех пользователей задерживало
+  // закрытие карточки на минуты (у админа — много файлов, у пользователя —
+  // лишние чтения чужих данных). Для обычного пользователя достаточно
+  // почистить только его собственный файл избранного.
+  const favoritesEmail = typeof user === 'string'
+    ? user
+    : (user && user.role === 'user' ? user.email : null)
+  void removeWordFromAllFavorites(id, favoritesEmail).catch((e) => {
     console.error('Failed to remove word from favorites after deletion:', e)
-  }
+  })
 
   return value
 }
