@@ -13,6 +13,10 @@ export const CATEGORIES_FILE = 'categories.json'
 export const RUNES_FILE = 'runes.json'
 export const RUNES_IMAGE_DIR = 'n_runy'
 export const QUEUE_FILE = 'favorites_queue.json'
+// 🗑️ Лёгкий журнал удалённых карточек: вместо перезаписи всего словаря
+// (1,3 МБ) при удалении дописываем маленькую запись, а при чтении скрываем
+// такие слова. Это делает удаление быстрым даже на медленном соединении.
+export const DELETED_FILE = 'deleted_words.json'
 
 // 📁 Папки данных пользователей: личные JSON-словари лежат в папке
 // пользователя (public/users/<email_folder>/dictionary.json), а при удалении

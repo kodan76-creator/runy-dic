@@ -113,6 +113,48 @@ describe('getDictionary', () => {
     expect(result.data.map((w: any) => w.word)).toEqual(['общее', 'личное'])
     expect(result.data[1]).toMatchObject({ __dictionarySource: 'personal' })
   })
+
+  it('скрывает карточку, удалённую через журнал удалений', async () => {
+    h.fetchGitHubFile.mockImplementation(async (name: string) => {
+      if (name === 'deleted_words.json') {
+        return {
+          data: [{ file: 'dictionary.json', id: '2', fp: '2\u0000б\u0000b' }],
+          sha: 'd1', ok: true, exists: true, encrypted: true,
+        }
+      }
+      return {
+        data: [
+          { id: '1', word: 'а', translation: 'a' },
+          { id: '2', word: 'б', translation: 'b' },
+          { id: '3', word: 'в', translation: 'v' },
+        ],
+        sha: 's1', ok: true, exists: true, encrypted: true,
+      }
+    })
+
+    const result = await getDictionary({ role: 'admin' })
+
+    expect(result.data.map((w: any) => w.id)).toEqual(['1', '3'])
+  })
+
+  it('не скрывает общее слово из-за удаления личного с тем же id', async () => {
+    h.fetchGitHubFile.mockImplementation(async (name: string) => {
+      if (name === 'deleted_words.json') {
+        return {
+          data: [{ file: USER_FILE, id: '2', fp: '2\u0000б\u0000b' }],
+          sha: 'd1', ok: true, exists: true, encrypted: true,
+        }
+      }
+      return {
+        data: [{ id: '2', word: 'б', translation: 'b' }],
+        sha: 's1', ok: true, exists: true, encrypted: true,
+      }
+    })
+
+    const result = await getDictionary({ role: 'admin' })
+
+    expect(result.data.map((w: any) => w.id)).toEqual(['2'])
+  })
 })
 
 // ⚡ Регресс скорости: одна операция со словарём = одно чтение + одна запись.
@@ -120,22 +162,29 @@ describe('getDictionary', () => {
 // формата и для верификации после PUT — 4 запроса 1 МБ на каждое действие.
 describe('запись словаря без лишних чтений', () => {
   const admin: any = { role: 'admin' }
+  const DELETED_FILE = 'deleted_words.json'
+  const wordsRead = () => h.fetchGitHubFile.mock.calls.filter(c => c[0] === 'dictionary.json')
 
   beforeEach(() => {
     vi.clearAllMocks()
-    h.fetchGitHubFile.mockResolvedValue({
-      data: [{ id: '1', word: 'а' }, { id: '2', word: 'б' }, { id: '3', word: 'в' }],
-      sha: 'sha-1',
-      ok: true,
-      exists: true,
-      encrypted: true,
+    h.fetchGitHubFile.mockImplementation(async (name: string) => {
+      if (name === DELETED_FILE) {
+        return { data: [], sha: null, ok: true, exists: false }
+      }
+      return {
+        data: [{ id: '1', word: 'а' }, { id: '2', word: 'б' }, { id: '3', word: 'в' }],
+        sha: 'sha-1',
+        ok: true,
+        exists: true,
+        encrypted: true,
+      }
     })
   })
 
   it('addWord обновляет файл после одного чтения и передаёт формат в запись', async () => {
     await addWord({ word: 'новое' }, 'admin@example.com', admin)
 
-    expect(h.fetchGitHubFile).toHaveBeenCalledTimes(1)
+    expect(wordsRead()).toHaveLength(1)
     expect(h.updateGitHubFile).toHaveBeenCalledTimes(1)
     const [file, arr, sha, options] = h.updateGitHubFile.mock.calls[0] as any
     expect(file).toBe('dictionary.json')
@@ -147,7 +196,7 @@ describe('запись словаря без лишних чтений', () => {
   it('updateWord меняет только нужную карточку', async () => {
     const saved = await updateWord('2', { word: 'исправленное' }, admin)
 
-    expect(h.fetchGitHubFile).toHaveBeenCalledTimes(1)
+    expect(wordsRead()).toHaveLength(1)
     expect(h.updateGitHubFile).toHaveBeenCalledTimes(1)
     expect(saved).toMatchObject({ id: '2', word: 'исправленное' })
     const arr = h.updateGitHubFile.mock.calls[0][1] as any[]
@@ -158,10 +207,32 @@ describe('запись словаря без лишних чтений', () => {
     const moved = await moveWordUp('3', admin)
 
     expect(moved).toBe(true)
-    expect(h.fetchGitHubFile).toHaveBeenCalledTimes(1)
+    expect(wordsRead()).toHaveLength(1)
     expect(h.updateGitHubFile).toHaveBeenCalledTimes(1)
     const arr = h.updateGitHubFile.mock.calls[0][1] as any[]
     expect(arr.map(w => w.id)).toEqual(['1', '3', '2'])
+  })
+
+  it('moveWordUp считает позиции без уже удалённых карточек', async () => {
+    h.fetchGitHubFile.mockImplementation(async (name: string) => {
+      if (name === DELETED_FILE) {
+        return {
+          data: [{ file: 'dictionary.json', id: '1', fp: '1\u0000а\u0000' }],
+          sha: 'd2', ok: true, exists: true, encrypted: true,
+        }
+      }
+      return {
+        data: [{ id: '1', word: 'а' }, { id: '2', word: 'б' }, { id: '3', word: 'в' }],
+        sha: 'sha-1', ok: true, exists: true, encrypted: true,
+      }
+    })
+
+    const moved = await moveWordUp('3', admin)
+
+    expect(moved).toBe(true)
+    const arr = h.updateGitHubFile.mock.calls[0][1] as any[]
+    // Удалённая карточка физически убирается, видимая «в» поднимается над «б».
+    expect(arr.map(w => w.id)).toEqual(['3', '2'])
   })
 
   it('deleteWord не ждёт очистку избранного', async () => {
@@ -173,10 +244,22 @@ describe('запись словаря без лишних чтений', () => {
     const removed = await deleteWord('2', admin)
 
     expect(removed).toMatchObject({ id: '2' })
-    expect(h.fetchGitHubFile).toHaveBeenCalledTimes(1)
-    expect(h.updateGitHubFile).toHaveBeenCalledTimes(1)
     expect(removeWordFromAllFavorites).toHaveBeenCalledWith('2', null)
     finishFavorites?.()
+  })
+
+  it('deleteWord дописывает журнал, а не перезаписывает словарь', async () => {
+    const snapshot = { id: '2', word: 'б' }
+    await deleteWord('2', admin, snapshot)
+
+    // Словарь на 1,3 МБ даже не читается и не записывается.
+    expect(wordsRead()).toHaveLength(0)
+    const dictionaryWrites = h.updateGitHubFile.mock.calls.filter(c => c[0] === 'dictionary.json')
+    expect(dictionaryWrites).toHaveLength(0)
+
+    const [file, arr] = h.updateGitHubFile.mock.calls[0] as any
+    expect(file).toBe(DELETED_FILE)
+    expect(arr).toEqual([{ file: 'dictionary.json', id: '2', fp: '2\u0000б\u0000' }])
   })
 
   it('deleteWord пользователя чистит только его избранное', async () => {

@@ -1,6 +1,6 @@
 // src/api/dictionary.js
 // Работа со словарём: общий (dictionary.json) и личные словари пользователей
-import { DATA_FILE, USERS_FILE, GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH } from './constants'
+import { DATA_FILE, DELETED_FILE, USERS_FILE, GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH } from './constants'
 import {
   fetchGitHubFile,
   fetchGitHubFileRaw,
@@ -24,6 +24,52 @@ import { removeWordFromAllFavorites } from './favorites'
 
 const getDictionaryFileName = (user) => resolveDictionaryFile(user)
 
+// 🗑️ Журнал удалений. Храним не только id, но и отпечаток слова: id в разных
+// импортированных словарях может совпадать, и удаление одной карточки не должно
+// скрывать новую карточку с тем же числовым id.
+type DeletedWordEntry = { file: string; id: string; fp?: string }
+
+const wordFingerprint = (word: any): string | null => {
+  if (!word || word.id == null) return null
+  return `${String(word.id)}\u0000${String(word.word ?? '')}\u0000${String(word.translation ?? '')}`
+}
+
+const getDeletedWordEntries = async (): Promise<DeletedWordEntry[] | null> => {
+  const { data, ok } = await fetchGitHubFile(DELETED_FILE, { conditional: true })
+  // Сеть/ошибка чтения: не скрываем ничего, иначе при сбое пропадут все
+  // когда-либо удалённые слова и пользователь увидит «воскресшие» карточки.
+  if (ok === false) return null
+  return Array.isArray(data) ? data : []
+}
+
+const filterDeletedWords = (words: any[], fileName: string, entries: DeletedWordEntry[] | null) => {
+  if (!entries || entries.length === 0) return words
+  const fps = new Set<string>()
+  const idsWithoutFp = new Set<string>()
+  for (const entry of entries) {
+    if (!entry || entry.file !== fileName || entry.id == null) continue
+    if (entry.fp) fps.add(entry.fp)
+    else idsWithoutFp.add(String(entry.id))
+  }
+  if (fps.size === 0 && idsWithoutFp.size === 0) return words
+  return words.filter(word => {
+    const fp = wordFingerprint(word)
+    if (fp && fps.has(fp)) return false
+    // Запись без отпечатка (удаление без снимка карточки) скрывает слово по id.
+    return !idsWithoutFp.has(String(word?.id))
+  })
+}
+
+// Снять пометки об удалении после импорта: импортированный файл — источник
+// истины, и восстановленные из бэкапа карточки не должны остаться скрытыми.
+const clearDeletedWordEntries = async (fileName: string) => {
+  await mutateDictionaryFile(DELETED_FILE, entries => {
+    const next = entries.filter(entry => !entry || entry.file !== fileName)
+    if (next.length === entries.length) return { next: entries, changed: false }
+    return { next, changed: true }
+  }, { compactDeleted: false })
+}
+
 export const getDictionary = async (user) => {
   try {
     // If the user is a paid regular user, return merged view of shared dictionary and personal file
@@ -31,12 +77,17 @@ export const getDictionary = async (user) => {
       const personalName = getDictionaryFileNameForEmail(user.email)
       // Два словаря читаются параллельно: при оплаченном пользователе иначе
       // задержка складывалась из двух последовательных запросов к GitHub.
-      const [shared, personal] = await Promise.all([
+      const [shared, personal, deleted] = await Promise.all([
         fetchGitHubFile(DATA_FILE),
         fetchGitHubFile(personalName),
+        getDeletedWordEntries(),
       ])
-      const sharedArr = Array.isArray(shared.data) ? shared.data.map(item => ({ ...item, __dictionarySource: 'shared' })) : []
-      const personalArr = Array.isArray(personal.data) ? personal.data.map(item => ({ ...item, __dictionarySource: 'personal' })) : []
+      const sharedArr = filterDeletedWords(
+        Array.isArray(shared.data) ? shared.data : [], DATA_FILE, deleted
+      ).map(item => ({ ...item, __dictionarySource: 'shared' }))
+      const personalArr = filterDeletedWords(
+        Array.isArray(personal.data) ? personal.data : [], personalName, deleted
+      ).map(item => ({ ...item, __dictionarySource: 'personal' }))
 
       // Дедупликация только ВНУТРИ каждого словаря. id уникален в рамках
       // одного файла, но общий и личный словари оба нумеруются с "1" —
@@ -58,7 +109,14 @@ export const getDictionary = async (user) => {
     }
 
     const fileName = getDictionaryFileName(user)
-    return fetchGitHubFile(fileName)
+    const [dict, deleted] = await Promise.all([
+      fetchGitHubFile(fileName),
+      getDeletedWordEntries(),
+    ])
+    return {
+      ...dict,
+      data: filterDeletedWords(Array.isArray(dict.data) ? dict.data : [], fileName, deleted),
+    }
   } catch (e) {
     console.error('getDictionary error:', e)
     return { data: [], sha: null, ok: false, exists: null }
@@ -127,6 +185,12 @@ export const importDictionary = async (newData, user = null) => {
           )
         }
       }
+
+      // Импорт заменяет содержимое файла целиком — снимаем пометки удаления,
+      // чтобы восстановленные карточки не остались скрытыми.
+      await clearDeletedWordEntries(fileName).catch((e) => {
+        console.warn('importDictionary: не удалось очистить журнал удалений:', e)
+      })
 
       return arr
     } catch (error) {
@@ -229,11 +293,19 @@ type DictionaryMutation = {
 
 const wait = (ms: number) => new Promise((res) => setTimeout(res, ms))
 
+// Диагностика реального времени операций: откройте страницу с ?perf=1
+// и смотрите консоль. В обычном режиме ничего не логируется.
+const PERF = typeof window !== 'undefined' && /(?:^|[?&])perf=1(?:&|$)/.test(window.location.search)
+const perfLog = (label: string, started: number) => {
+  if (PERF) console.info(`[perf] ${label}: ${Math.round(performance.now() - started)}ms`)
+}
+
 const mutateDictionaryFile = async (
   fileName: string,
   mutate: (arr: any[]) => DictionaryMutation,
-  maxRetries = 3
+  options: { maxRetries?: number; conditional?: boolean; compactDeleted?: boolean } = {}
 ) => {
+  const { maxRetries = 3, conditional = true, compactDeleted = true } = options
   // GitHub не допускает параллельные GET→PUT одного файла: несколько быстрых
   // правок подряд должны выстроиться в очередь, иначе 409/422 замедляют запись.
   return withWriteLock(fileName, async () => {
@@ -242,16 +314,30 @@ const mutateDictionaryFile = async (
       try {
         // Условный GET: если файл не изменился с прошлого чтения, GitHub вернёт
         // 304 без 1+ МБ тела — сохранение карточки не ждёт повторной загрузки словаря.
-        const { data, sha, exists, ok, encrypted } = await fetchGitHubFile(fileName, { conditional: true })
+        const readStart = performance.now()
+        const { data, sha, exists, ok, encrypted } = conditional
+          ? await fetchGitHubFile(fileName, { conditional: true })
+          : await fetchGitHubFile(fileName)
+        perfLog(`read ${fileName} (attempt ${attempt + 1})`, readStart)
         // Файл есть (или его существование неизвестно из-за сбоя сети), но он не
         // прочитан — писать нельзя: можно затереть словарь пустым массивом.
         if (!ok && exists !== false) {
           throw new Error(`Не удалось прочитать файл словаря (${fileName}). Обновите страницу и попробуйте ещё раз.`)
         }
-        const arr = Array.isArray(data) ? [...data] : []
+        const raw = Array.isArray(data) ? [...data] : []
+        // 🗑️ Удалённые карточки сначала лежат только в журнале. Перед любой
+        // правкой физически убираем их из массива: иначе перемещение считало бы
+        // позиции вместе со скрытыми словами и визуально «не двигало» карточку.
+        let arr = raw
+        if (compactDeleted) {
+          const deleted = await getDeletedWordEntries()
+          arr = filterDeletedWords(raw, fileName, deleted)
+        }
         const { next, changed, value } = mutate(arr)
         if (!changed) return { changed: false as const, next: arr, sha: sha as string | null, value }
+        const writeStart = performance.now()
         await updateGitHubFile(fileName, next, sha, { encrypted: encrypted ?? true, pretty: false })
+        perfLog(`write ${fileName} (attempt ${attempt + 1})`, writeStart)
         return { changed: true as const, next, sha: sha as string | null, value }
       } catch (error) {
         lastError = error
@@ -328,7 +414,7 @@ export const updateWord = async (id, updatedData, user = null) => {
   return value ?? { id, ...updatedData }
 }
 
-export const deleteWord = async (id, user: any = null) => {
+export const deleteWord = async (id, user: any = null, wordSnapshot: any = null) => {
   const fileName = getWriteFileName(user)
 
   // 🌐 Оффлайн: применяем к кэшу + ставим в очередь на синхронизацию
@@ -344,15 +430,24 @@ export const deleteWord = async (id, user: any = null) => {
     return { id }
   }
 
-  const { value } = await mutateDictionaryFile(fileName, arr => {
-    const idx = wordIndexById(arr, id)
-    if (idx === -1) {
-      throw new Error('Запись не найдена или доступ запрещён')
+  // 🚀 Не перезаписываем весь словарь (1,3 МБ) ради одной карточки.
+  // Дописываем маленькую запись в журнал удалений; getDictionary скроет слово,
+  // а первая же обычная правка словаря физически уберёт его из файла.
+  const deleteStarted = performance.now()
+  const fp = wordFingerprint(wordSnapshot) ?? undefined
+  await mutateDictionaryFile(DELETED_FILE, entries => {
+    const alreadyDeleted = entries.some((entry: any) =>
+      entry && entry.file === fileName && (
+        fp ? entry.fp === fp : entry.id != null && String(entry.id) === String(id) && !entry.fp
+      )
+    )
+    if (alreadyDeleted) return { next: entries, changed: false }
+    return {
+      next: [...entries, { file: fileName, id: String(id), ...(fp ? { fp } : {}) }],
+      changed: true,
     }
-    const next = [...arr]
-    const [removed] = next.splice(idx, 1)
-    return { next, changed: true, value: removed }
-  })
+  }, { compactDeleted: false })
+  perfLog(`deleteWord ${fileName} total`, deleteStarted)
 
   // 🧹 Чистим избранное в фоне: это не часть самой операции удаления карточки.
   // Раньше ожидание обхода файлов избранного всех пользователей задерживало
@@ -366,7 +461,7 @@ export const deleteWord = async (id, user: any = null) => {
     console.error('Failed to remove word from favorites after deletion:', e)
   })
 
-  return value
+  return { id }
 }
 
 // 🏷 Убрать id категории из словарей после её удаления из справочника.

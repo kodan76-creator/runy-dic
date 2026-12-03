@@ -165,10 +165,28 @@ describe('AdminPanel: удаление карточки', () => {
 
     fireEvent.click(container.querySelector('.word-item .delete-btn') as HTMLElement)
 
-    await waitFor(() => expect(deleteWord).toHaveBeenCalledWith('1', expect.objectContaining({ role: 'admin' })))
+    await waitFor(() => expect(deleteWord).toHaveBeenCalledWith(
+      '1',
+      expect.objectContaining({ role: 'admin' }),
+      expect.objectContaining({ id: '1' })
+    ))
     await waitFor(() => expect(container.querySelectorAll('.word-item')).toHaveLength(1))
     expect(vi.mocked(getDictionary).mock.calls.length).toBe(dictionaryLoadsBefore)
     expect(confirmSpy).toHaveBeenCalled()
+  })
+
+  it('возвращает карточку, если запись на GitHub не удалась', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    vi.mocked(deleteWord).mockRejectedValueOnce(new Error('нет сети'))
+    const { container } = render(
+      <AdminPanel currentUser={null} onAdminLogin={vi.fn()} onAdminLogout={vi.fn()} />,
+    )
+
+    await waitFor(() => expect(container.querySelectorAll('.word-item')).toHaveLength(2))
+    fireEvent.click(container.querySelector('.word-item .delete-btn') as HTMLElement)
+
+    await waitFor(() => expect(deleteWord).toHaveBeenCalled())
+    await waitFor(() => expect(container.querySelectorAll('.word-item')).toHaveLength(2))
   })
 })
 

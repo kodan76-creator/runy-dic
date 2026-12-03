@@ -187,6 +187,10 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
   const wordsListRef = useRef(null)
   // Фоновые рефреши могут пересекаться: применяем только последний результат.
   const wordsRefreshSeqRef = useRef(0)
+  // Актуальный список слов для обработчиков без зависимости от него:
+  // иначе handleDelete менялся бы на каждое изменение словаря и ломал memo.
+  const wordsRef = useRef(words)
+  wordsRef.current = words
 
   // 💾 Сохраняем/восстанавливаем позицию прокрутки списка слов при обновлении страницы
   useScrollRestoration(wordsListRef, 'scroll_admin_words', [words.length])
@@ -503,6 +507,19 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
         const idx = findWordIndexById(prev, id)
         if (idx === -1) return prev
         return prev.filter((_, i) => i !== idx)
+      })
+    })
+  }, [])
+
+  // Если запись на GitHub не удалась, возвращаем карточку на прежнее место.
+  const rollbackLocalDelete = useCallback((word, index) => {
+    if (!word) return
+    startTransition(() => {
+      setWords(prev => {
+        if (prev.some(w => String(w?.id) === String(word.id))) return prev
+        const next = [...prev]
+        next.splice(Math.min(Math.max(index, 0), next.length), 0, word)
+        return next
       })
     })
   }, [])
@@ -1105,23 +1122,29 @@ function AdminPanel({ currentUser, onAdminLogin, onAdminLogout }) {
         setError('Недостаточно прав для удаления этой записи')
         return
       }
+      // Убираем карточку сразу: запись большого словаря на GitHub может идти
+      // десятки секунд, и пользователь не должен всё это время ждать.
+      const index = findWordIndexById(wordsRef.current, id)
+      const removedWord = index === -1 ? null : wordsRef.current[index]
+      applyLocalDelete(id)
+      // Инвалидируем возможный фоновый рефреш, начатый до удаления, чтобы
+      // он не вернул удалённую карточку в список.
+      ++wordsRefreshSeqRef.current
+      showMessage('🗑 Удаляем карточку…')
       try {
-        await deleteWord(id, activeUser)
-        applyLocalDelete(id)
-        // Инвалидируем возможный фоновый рефреш, начатый до удаления, чтобы
-        // он не вернул удалённую карточку в список.
-        ++wordsRefreshSeqRef.current
+        await deleteWord(id, activeUser, removedWord)
         showMessage('✅ Карточка удалена')
         // Полную перезагрузку словаря после удаления не делаем: локальный
         // список уже обновлён, а лишнее чтение 1,3 МБ + перерисовка всех 3699
         // карточек + повторный прогрев тысяч аудиофайлов растягивали удаление
         // на минуты. Следующая загрузка страницы сверяет данные с сервером.
       } catch (err) {
+        rollbackLocalDelete(removedWord, index)
         setError('Ошибка удаления: ' + err.message)
         showMessage('❌ ' + err.message, 'error')
       }
     }
-  }, [activeUser, isRestrictedUser, applyLocalDelete, showMessage, setError])
+  }, [activeUser, isRestrictedUser, applyLocalDelete, rollbackLocalDelete, showMessage, setError])
 
   const handleMoveWordUp = useCallback(async (id) => {
     try {
