@@ -210,17 +210,17 @@
     "createdBy": "ya.kodan76@ya.ru"
   },
   {
-    "name": "РОО",
-    "description": "",
-    "id": "1797709261457",
-    "createdAt": "2026-12-19T19:41:01.457Z",
-    "createdBy": "ya.kodan76@ya.ru"
-  },
-  {
     "name": "МРО",
     "description": "",
     "id": "1778594679997",
     "createdAt": "2026-05-12T14:04:39.997Z",
+    "createdBy": "ya.kodan76@ya.ru"
+  },
+  {
+    "name": "РОО",
+    "description": "",
+    "id": "1797709261457",
+    "createdAt": "2026-12-19T19:41:01.457Z",
     "createdBy": "ya.kodan76@ya.ru"
   },
   {
