@@ -535,7 +535,8 @@ export default function Home({ user, onLogout, onUserUpdate }) {
 
   const hasSharedDictionaryAccess = Boolean(user?.paid)
   const deferredSearchTerm = useDeferredValue(searchTerm)
-  const [visibleCount, setVisibleCount] = useState(200)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(800)
 
   const categoryNameToId = useMemo(() => {
     const map = new Map<string, string>()
@@ -607,10 +608,55 @@ export default function Home({ user, onLogout, onUserUpdate }) {
   }, [indexedWords, deferredSearchTerm, hasSharedDictionaryAccess, dictionarySourceFilter, selectedFilters, sortMode, showOnlyFavorites, favorites])
 
   useEffect(() => {
-    setVisibleCount(200)
+    const el = resultsRef.current
+    if (el) el.scrollTop = 0
+    setScrollTop(0)
   }, [deferredSearchTerm, dictionarySourceFilter, selectedFilters, sortMode, showOnlyFavorites, viewMode])
 
-  const visibleFiltered = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount])
+  useEffect(() => {
+    const el = resultsRef.current
+    if (!el || viewMode !== 'dictionary') return
+    const update = () => {
+      setScrollTop(el.scrollTop)
+      setViewportHeight(el.clientHeight || 800)
+    }
+    update()
+    let raf = 0
+    const onScroll = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(update)
+    }
+    el.addEventListener('scroll', onScroll, { passive: true })
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => update()) : null
+    ro?.observe(el)
+    window.addEventListener('resize', update)
+    return () => {
+      cancelAnimationFrame(raf)
+      el.removeEventListener('scroll', onScroll)
+      ro?.disconnect()
+      window.removeEventListener('resize', update)
+    }
+  }, [viewMode, loading, filtered.length])
+
+  const ITEM_ESTIMATE = 190
+  const OVERSCAN = 8
+  const virtual = useMemo(() => {
+    const total = filtered.length
+    const start = Math.max(0, Math.floor(scrollTop / ITEM_ESTIMATE) - OVERSCAN)
+    const visible = Math.ceil(viewportHeight / ITEM_ESTIMATE) + OVERSCAN * 2
+    const end = Math.min(total, start + visible)
+    return {
+      start,
+      end,
+      topPad: start * ITEM_ESTIMATE,
+      bottomPad: Math.max(0, (total - end) * ITEM_ESTIMATE),
+    }
+  }, [filtered.length, scrollTop, viewportHeight])
+
+  const visibleFiltered = useMemo(
+    () => filtered.slice(virtual.start, virtual.end),
+    [filtered, virtual.start, virtual.end]
+  )
   const filteredRunes = useMemo(() => {
     const term = (runesSearchTerm || '').toLowerCase().trim()
     if (!term) return runes
@@ -1109,6 +1155,7 @@ export default function Home({ user, onLogout, onUserUpdate }) {
           <div className="results" ref={resultsRef}>
             {filtered.length > 0 ? (
               <>
+                {virtual.topPad > 0 && <div style={{ height: virtual.topPad }} aria-hidden="true" />}
                 {visibleFiltered.map(item => (
                   <WordCard
                     key={`${item.__dictionarySource || 'personal'}:${item.id}`}
@@ -1121,41 +1168,12 @@ export default function Home({ user, onLogout, onUserUpdate }) {
                     onScrollTop={scrollResultsToTop}
                   />
                 ))}
-                {filtered.length > visibleFiltered.length && (
-                  <div className="state-block" style={{ padding: '16px 0 24px' }}>
-                    <p style={{ marginBottom: 12 }}>
-                      Показано {visibleFiltered.length} из {filtered.length}
-                    </p>
-                    <button
-                      className="state-reset-btn"
-                      onClick={() => setVisibleCount((c) => c + 200)}
-                    >
-                      Показать ещё
-                    </button>
-                  </div>
-                )}
+                {virtual.bottomPad > 0 && <div style={{ height: virtual.bottomPad }} aria-hidden="true" />}
+                <div className="results-virtual-status" style={{ padding: '8px 0 16px', textAlign: 'center', opacity: 0.75, fontSize: 12 }}>
+                  Показано {Math.min(virtual.end, filtered.length)} из {filtered.length}
+                </div>
               </>
-            ) : (
-              <div className="state-block empty-state">
-                <div className="state-icon" aria-hidden="true">🔍</div>
-                <h2>{words.length === 0 ? 'Словарь пуст' : 'Ничего не найдено'}</h2>
-                <p>
-                  {words.length === 0
-                    ? 'В словаре пока нет записей.'
-                    : 'По вашему запросу ничего не нашлось. Попробуйте изменить поиск или фильтры.'}
-                </p>
-                {(searchTerm || selectedFilters.length > 0 || showOnlyFavorites) && (
-                  <button
-                    className="state-reset-btn"
-                    onClick={() => { setSearchTerm(''); clearFilters(); setShowOnlyFavorites(false) }}
-                  >
-                    Сбросить поиск и фильтры
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        </>
+            ) : (        </>
       ) : (
         <div className={`runes-dictionary-section${runesSubMode === 'layout' ? ' runes-layout-active' : ''}`} ref={runesSectionRef}>
           <div className="runes-sub-toggle" role="group" aria-label="Подраздел рун">
