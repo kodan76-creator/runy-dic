@@ -1,6 +1,6 @@
 // src/pages/Home.jsx
 // Главный экран для ПОЛЬЗОВАТЕЛЕЙ
-import { useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef, useDeferredValue } from 'react'
 import { logoutUser, getDictionary, logSearch, getCategories, getFavoritesForUser, updateFavoritesForUser, collectAudioUrls, collectImageUrls, getRunes, precacheUrls, emailToFolderName, getCachedCategories, getCachedRunes, cacheRunesForOffline, flushOfflineChanges } from '../githubApi'
 import { categoryLabel } from '../api/categories'
 import { RUNES_IMAGE_DIR } from '../api/constants'
@@ -534,15 +534,29 @@ export default function Home({ user, onLogout, onUserUpdate }) {
   }, [searchTerm, user])
 
   const hasSharedDictionaryAccess = Boolean(user?.paid)
+  const deferredSearchTerm = useDeferredValue(searchTerm)
+  const [visibleCount, setVisibleCount] = useState(200)
 
-  const filtered = words
-    .filter(w => {
-      const term = searchTerm.toLowerCase()
-      if (hasSharedDictionaryAccess && dictionarySourceFilter !== 'all') {
-        const expectedSource = dictionarySourceFilter === 'shared' ? 'shared' : 'personal'
-        if (w.__dictionarySource !== expectedSource) return false
+  const categoryNameToId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const c of categories as any[]) {
+      if (!c) continue
+      const name = String(c.name || '').trim().toLowerCase()
+      if (name && c.id != null) map.set(name, String(c.id))
+    }
+    return map
+  }, [categories])
+
+  const indexedWords = useMemo(() => {
+    return (words as any[]).map((w) => {
+      let categoryIds: string[] = []
+      if (Array.isArray(w.category)) {
+        categoryIds = w.category.map((v: any) => String(v)).filter(Boolean)
+      } else if (typeof w.category === 'string' && w.category.trim().length > 0) {
+        const mapped = categoryNameToId.get(w.category.trim().toLowerCase())
+        if (mapped) categoryIds = [mapped]
       }
-      const matchesText = [
+      const haystack = [
         w.word,
         w.transcription,
         w.translation,
@@ -551,42 +565,52 @@ export default function Home({ user, onLogout, onUserUpdate }) {
         w.transcription2,
         w.audio,
         w.audio2,
-      ].some(value => value?.toLowerCase().includes(term))
+      ]
+        .filter((v) => v != null && v !== '')
+        .join('\n')
+        .toLowerCase()
+      return { w, categoryIds, haystack }
+    })
+  }, [words, categoryNameToId])
 
-      if (!matchesText) return false
-
-      // category filtering
-      if (selectedFilters && selectedFilters.length > 0) {
-        // normalize word categories to array of ids
-        let wordCats: any[] = []
-        if (Array.isArray(w.category)) wordCats = w.category
-        else if (typeof w.category === 'string' && w.category.trim().length > 0) {
-          // try to map legacy string to category id
-          const matched = categories.find(c => c.name === w.category || c.name === w.category.trim())
-          if (matched) wordCats = [matched.id]
+  const filtered = useMemo(() => {
+    const term = deferredSearchTerm.trim().toLowerCase()
+    const selected = new Set((selectedFilters as any[]).map((v) => String(v)))
+    const result = indexedWords
+      .filter(({ w, haystack, categoryIds }) => {
+        if (hasSharedDictionaryAccess && dictionarySourceFilter !== 'all') {
+          const expectedSource = dictionarySourceFilter === 'shared' ? 'shared' : 'personal'
+          if ((w as any).__dictionarySource !== expectedSource) return false
         }
+        if (term && !haystack.includes(term)) return false
+        if (selected.size > 0) {
+          if (categoryIds.length === 0) return false
+          let intersects = false
+          for (const id of categoryIds) {
+            if (selected.has(String(id))) { intersects = true; break }
+          }
+          if (!intersects) return false
+        }
+        return true
+      })
+      .map(({ w }) => w)
+      .sort((a: any, b: any) => {
+        if (sortMode === 'order') return 0
+        const key = sortMode === 'runes' ? 'word' : 'translation'
+        return String(a[key] || '').localeCompare(String(b[key] || ''), 'ru')
+      })
+      .filter((item: any) => {
+        if (!showOnlyFavorites) return true
+        return favorites.has(String(item.id))
+      })
+    return result
+  }, [indexedWords, deferredSearchTerm, hasSharedDictionaryAccess, dictionarySourceFilter, selectedFilters, sortMode, showOnlyFavorites, favorites])
 
-        // if no categories on word, exclude
-        if (wordCats.length === 0) return false
+  useEffect(() => {
+    setVisibleCount(200)
+  }, [deferredSearchTerm, dictionarySourceFilter, selectedFilters, sortMode, showOnlyFavorites, viewMode])
 
-        // keep if intersection
-        const intersects = wordCats.some(id => selectedFilters.includes(id))
-        return intersects
-      }
-
-      return true
-    })
-    .sort((a, b) => {
-      if (sortMode === 'order') return 0 // порядок админки (как в файле)
-      const key = sortMode === 'runes' ? 'word' : 'translation'
-      return (a[key] || '').localeCompare(b[key] || '', 'ru')
-    })
-    .filter(item => {
-      if (!showOnlyFavorites) return true
-      return favorites.has(String(item.id))
-    })
-
-  // 🔎 Фильтрация рун по поисковому запросу (Новые Руны)
+  const visibleFiltered = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount])
   const filteredRunes = useMemo(() => {
     const term = (runesSearchTerm || '').toLowerCase().trim()
     if (!term) return runes
@@ -1083,25 +1107,42 @@ export default function Home({ user, onLogout, onUserUpdate }) {
           )}
 
           <div className="results" ref={resultsRef}>
-            {filtered.length > 0 ? filtered.map(item => (
-              <WordCard
-                key={`${item.__dictionarySource || 'personal'}:${item.id}`}
-                item={item}
-                categories={categories}
-                searchTerm={searchTerm}
-                isFavorite={favorites.has(String(item.id))}
-                onToggleFavorite={() => toggleFavorite(item.id)}
-                onPlayAudio={audio.handleSingleAudio}
-                onScrollTop={scrollResultsToTop}
-              />
-            )) : (
+            {filtered.length > 0 ? (
+              <>
+                {visibleFiltered.map(item => (
+                  <WordCard
+                    key={`${item.__dictionarySource || 'personal'}:${item.id}`}
+                    item={item}
+                    categories={categories}
+                    searchTerm={deferredSearchTerm}
+                    isFavorite={favorites.has(String(item.id))}
+                    onToggleFavorite={() => toggleFavorite(item.id)}
+                    onPlayAudio={audio.handleSingleAudio}
+                    onScrollTop={scrollResultsToTop}
+                  />
+                ))}
+                {filtered.length > visibleFiltered.length && (
+                  <div className="state-block" style={{ padding: '16px 0 24px' }}>
+                    <p style={{ marginBottom: 12 }}>
+                      Показано {visibleFiltered.length} из {filtered.length}
+                    </p>
+                    <button
+                      className="state-reset-btn"
+                      onClick={() => setVisibleCount((c) => c + 200)}
+                    >
+                      Показать ещё
+                    </button>
+                  </div>
+                )}
+              </>
+            ) : (
               <div className="state-block empty-state">
                 <div className="state-icon" aria-hidden="true">🔍</div>
                 <h2>{words.length === 0 ? 'Словарь пуст' : 'Ничего не найдено'}</h2>
                 <p>
                   {words.length === 0
-                    ? 'В словаре пока нет карточек.'
-                    : 'По вашему запросу ничего не найдено. Попробуйте изменить запрос или фильтры.'}
+                    ? 'В словаре пока нет записей.'
+                    : 'По вашему запросу ничего не нашлось. Попробуйте изменить поиск или фильтры.'}
                 </p>
                 {(searchTerm || selectedFilters.length > 0 || showOnlyFavorites) && (
                   <button
