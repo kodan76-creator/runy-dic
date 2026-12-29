@@ -1173,7 +1173,27 @@ export default function Home({ user, onLogout, onUserUpdate }) {
                   Показано {Math.min(virtual.end, filtered.length)} из {filtered.length}
                 </div>
               </>
-            ) : (        </>
+            ) : (
+              <div className="state-block empty-state">
+                <div className="state-icon" aria-hidden="true">🔍</div>
+                <h2>{words.length === 0 ? 'Словарь пуст' : 'Ничего не найдено'}</h2>
+                <p>
+                  {words.length === 0
+                    ? 'В словаре пока нет записей.'
+                    : 'По вашему запросу ничего не нашлось. Попробуйте изменить поиск или фильтры.'}
+                </p>
+                {(searchTerm || selectedFilters.length > 0 || showOnlyFavorites) && (
+                  <button
+                    className="state-reset-btn"
+                    onClick={() => { setSearchTerm(''); clearFilters(); setShowOnlyFavorites(false) }}
+                  >
+                    Сбросить поиск и фильтры
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </>
       ) : (
         <div className={`runes-dictionary-section${runesSubMode === 'layout' ? ' runes-layout-active' : ''}`} ref={runesSectionRef}>
           <div className="runes-sub-toggle" role="group" aria-label="Подраздел рун">
