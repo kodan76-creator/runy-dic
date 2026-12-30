@@ -355,3 +355,155 @@ describe('Чипы «Категории:» и осиротевшие id кате
     expect(stats.textContent).not.toContain('1785027725930')
   })
 })
+
+// ── Расширенный поиск в словаре пользователя ─────────────────────────────────
+describe('Расширенный поиск на главном экране', () => {
+  const WORDS: any[] = [
+    { id: '1', word: 'Ас', translation: 'бог, владыка', example: 'Ас стоит у врат', audio: 'as.mp3', __dictionarySource: 'shared' },
+    { id: '2', word: 'Берёза', translation: 'дерево белое', audio: 'ber.mp3', __dictionarySource: 'personal' },
+    { id: '3', word: 'Бог', translation: 'высшая сила', example: 'Един бог', __dictionarySource: 'personal' },
+    { id: '4', word: 'Богатырь', translation: 'воин', __dictionarySource: 'personal' },
+  ]
+
+  const searchInput = () => screen.getByLabelText('Поиск по словарю') as HTMLInputElement
+  const resultsEl = () => document.querySelector('.results') as HTMLElement
+  const cardWords = () => Array.from(resultsEl().querySelectorAll('.card .word')).map(el => el.textContent)
+  const typeQuery = (value: string) => fireEvent.change(searchInput(), { target: { value } })
+  const openOptions = () => fireEvent.click(screen.getByRole('button', { name: 'Расширенный поиск' }))
+  const optionChip = (group: string, label: string) => {
+    const el = Array.from(document.querySelectorAll(`[aria-label="${group}"] button`))
+      .find(b => b.textContent === label)
+    expect(el).toBeTruthy()
+    return el as HTMLButtonElement
+  }
+  const checkbox = (label: string) => {
+    const el = Array.from(document.querySelectorAll('.search-option-check'))
+      .find(l => l.textContent?.includes(label))?.querySelector('input')
+    expect(el).toBeTruthy()
+    return el as HTMLInputElement
+  }
+
+  async function renderWithWords() {
+    vi.mocked(getDictionary).mockResolvedValueOnce({ data: WORDS, sha: null, ok: true, exists: true } as any)
+    vi.mocked(getCategories).mockResolvedValueOnce({ data: [], sha: null, ok: true, exists: true } as any)
+    render(<Home user={PAID_USER} onLogout={vi.fn()} onUserUpdate={vi.fn()} />)
+    await waitFor(() => expect(document.querySelector('.results')).toBeTruthy())
+  }
+
+  it('открывает и закрывает панель расширенного поиска', async () => {
+    await renderWithWords()
+    expect(document.querySelector('.search-options-panel')).toBeNull()
+
+    openOptions()
+    expect(document.querySelector('.search-options-panel')).toBeInTheDocument()
+    expect(optionChip('Область поиска', 'Везде').getAttribute('aria-pressed')).toBe('true')
+    expect(optionChip('Режим поиска', 'Все слова').getAttribute('aria-pressed')).toBe('true')
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(document.querySelector('.search-options-panel')).toBeNull()
+  })
+
+  it('поиск по выбранному полю: «Перевод» не находит совпадения в слове', async () => {
+    await renderWithWords()
+    typeQuery('бог')
+    await waitFor(() => expect(cardWords()).toEqual(['Ас', 'Бог', 'Богатырь']))
+
+    openOptions()
+    fireEvent.click(optionChip('Область поиска', 'Перевод'))
+    await waitFor(() => expect(cardWords()).toEqual(['Ас']))
+  })
+
+  it('режимы «Все слова», «Любое слово» и «Точная фраза»', async () => {
+    await renderWithWords()
+    openOptions()
+
+    typeQuery('владыка дерево')
+    await waitFor(() => expect(cardWords()).toEqual([]))
+    fireEvent.click(optionChip('Режим поиска', 'Любое слово'))
+    await waitFor(() => expect(cardWords()).toEqual(['Ас', 'Берёза']))
+
+    fireEvent.click(optionChip('Режим поиска', 'Точная фраза'))
+    typeQuery('бог, владыка')
+    await waitFor(() => expect(cardWords()).toEqual(['Ас']))
+  })
+
+  it('«Целые слова» отсекает совпадения внутри слова', async () => {
+    await renderWithWords()
+    openOptions()
+    fireEvent.click(optionChip('Область поиска', 'Слово'))
+    typeQuery('бог')
+    await waitFor(() => expect(cardWords()).toEqual(['Бог', 'Богатырь']))
+
+    fireEvent.click(checkbox('Целые слова'))
+    await waitFor(() => expect(cardWords()).toEqual(['Бог']))
+  })
+
+  it('«Не различать ё/е» можно отключить', async () => {
+    await renderWithWords()
+    typeQuery('береза')
+    await waitFor(() => expect(cardWords()).toEqual(['Берёза']))
+
+    openOptions()
+    fireEvent.click(checkbox('Не различать ё/е'))
+    await waitFor(() => expect(cardWords()).toEqual([]))
+
+    typeQuery('берёза')
+    await waitFor(() => expect(cardWords()).toEqual(['Берёза']))
+  })
+
+  it('«Только с аудио» работает даже без поискового запроса и показывает сводку', async () => {
+    await renderWithWords()
+    openOptions()
+    fireEvent.click(checkbox('Только с аудио'))
+    await waitFor(() => expect(cardWords()).toEqual(['Ас', 'Берёза']))
+    expect(document.querySelector('.search-summary')?.textContent).toContain('Найдено: 2 из 4')
+  })
+
+  it('сортировка «совпадение» ставит точное совпадение в слове первым', async () => {
+    await renderWithWords()
+    typeQuery('бог')
+    await waitFor(() => expect(cardWords()).toEqual(['Ас', 'Бог', 'Богатырь']))
+
+    const relevance = Array.from(document.querySelectorAll('input[name="sortMode"]'))
+      .find(i => (i as HTMLInputElement).value === 'relevance') as HTMLInputElement
+    fireEvent.click(relevance)
+    await waitFor(() => expect(cardWords()[0]).toBe('Бог'))
+  })
+
+  it('Enter сохраняет запрос в историю, клик по нему повторяет поиск, очистка убирает историю', async () => {
+    await renderWithWords()
+    typeQuery('владыка')
+    fireEvent.keyDown(searchInput(), { key: 'Enter' })
+    typeQuery('')
+
+    openOptions()
+    const historyChip = Array.from(document.querySelectorAll('.search-history-chip'))
+      .find(b => b.textContent === 'владыка') as HTMLButtonElement | undefined
+    expect(historyChip).toBeTruthy()
+
+    fireEvent.click(historyChip!)
+    await waitFor(() => expect(searchInput().value).toBe('владыка'))
+    await waitFor(() => expect(cardWords()).toEqual(['Ас']))
+
+    openOptions()
+    fireEvent.click(screen.getByText('Очистить'))
+    expect(document.querySelector('.search-history-chip')).toBeNull()
+  })
+
+  it('настройки поиска сохраняются в localStorage и подсвечиваются все слова запроса', async () => {
+    await renderWithWords()
+    openOptions()
+    fireEvent.click(optionChip('Область поиска', 'Примеры'))
+    fireEvent.click(checkbox('Целые слова'))
+
+    const saved = JSON.parse(localStorage.getItem(`settings:${PAID_USER.email}`) || '{}')
+    expect(saved.searchOptions.scope).toBe('examples')
+    expect(saved.searchOptions.wholeWords).toBe(true)
+
+    typeQuery('ас врат')
+    await waitFor(() => expect(cardWords()).toEqual(['Ас']))
+    const marks = Array.from(document.querySelectorAll('.card .search-hit')).map(m => m.textContent)
+    expect(marks).toContain('Ас')
+    expect(marks).toContain('врат')
+  })
+})

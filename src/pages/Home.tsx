@@ -14,7 +14,30 @@ import RuneAlphabet from '../components/RuneAlphabet'
 import ScrollTopButton from '../components/ScrollTopButton'
 import FilterModal from '../components/FilterModal'
 import ThemeToggle from '../components/ThemeToggle'
+import {
+  DEFAULT_SEARCH_OPTIONS,
+  indexWords,
+  normalizeSearchOptions,
+  scoreDictionaryWord,
+  type SearchMode,
+  type SearchOptions,
+  type SearchScope,
+} from '../utils/dictionarySearch'
 import '../App.css'
+
+const SCOPE_OPTIONS: Array<{ value: SearchScope; label: string }> = [
+  { value: 'all', label: 'Везде' },
+  { value: 'word', label: 'Слово' },
+  { value: 'translation', label: 'Перевод' },
+  { value: 'transcription', label: 'Транскрипция' },
+  { value: 'examples', label: 'Примеры' },
+]
+
+const MODE_OPTIONS: Array<{ value: SearchMode; label: string; title: string }> = [
+  { value: 'all', label: 'Все слова', title: 'Найти карточки, где есть каждое слово запроса' },
+  { value: 'any', label: 'Любое слово', title: 'Найти карточки, где есть хотя бы одно слово запроса' },
+  { value: 'phrase', label: 'Точная фраза', title: 'Искать как непрерывную фразу' },
+]
 
 export default function Home({ user, onLogout, onUserUpdate }) {
   const [searchTerm, setSearchTerm] = useState('')
@@ -127,12 +150,24 @@ export default function Home({ user, onLogout, onUserUpdate }) {
     dictionarySourceFilter: 'all',
     selectedFilters: [],
     showOnlyFavorites: false,
+    searchOptions: DEFAULT_SEARCH_OPTIONS,
+    searchHistory: [] as string[],
   }
   const loadSettings = () => {
     if (!user?.email) return { ...DEFAULT_SETTINGS }
     try {
       const raw = localStorage.getItem(`settings:${user.email}`)
-      if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) }
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        return {
+          ...DEFAULT_SETTINGS,
+          ...parsed,
+          searchOptions: normalizeSearchOptions(parsed.searchOptions),
+          searchHistory: Array.isArray(parsed.searchHistory)
+            ? parsed.searchHistory.filter((v: unknown) => typeof v === 'string' && v.trim()).slice(0, 8)
+            : [],
+        }
+      }
     } catch (e) {
       console.error('Failed to load settings from localStorage', e)
     }
@@ -147,6 +182,10 @@ export default function Home({ user, onLogout, onUserUpdate }) {
   const [favorites, setFavorites] = useState(new Set())
   const [showOnlyFavorites, setShowOnlyFavorites] = useState(savedSettings.showOnlyFavorites)
   const [dictionarySourceFilter, setDictionarySourceFilter] = useState(savedSettings.dictionarySourceFilter)
+  const [searchOptions, setSearchOptions] = useState<SearchOptions>(savedSettings.searchOptions)
+  const [searchHistory, setSearchHistory] = useState<string[]>(savedSettings.searchHistory)
+  const [showSearchOptions, setShowSearchOptions] = useState(false)
+  const searchWrapperRef = useRef<HTMLDivElement | null>(null)
   const writeQueueRef = useRef(Promise.resolve()) // serialize favorites writes
   const favoritesLoadedRef = useRef(false) // избранное загружено хотя бы раз — до этого на сервер не пишем
   const lastSyncedFavoritesRef = useRef<string | null>(null) // снимок последней записи — то же самое повторно не пишем
@@ -347,7 +386,7 @@ export default function Home({ user, onLogout, onUserUpdate }) {
     })
   }
 
-  // Сохраняем выбранные настройки (сортировка, режим воспроизведения, фильтры) в localStorage
+  // Сохраняем выбранные настройки (сортировка, поиск, воспроизведение, фильтры) в localStorage
   useEffect(() => {
     if (!user?.email) return
     try {
@@ -357,11 +396,32 @@ export default function Home({ user, onLogout, onUserUpdate }) {
         dictionarySourceFilter,
         selectedFilters,
         showOnlyFavorites,
+        searchOptions,
+        searchHistory,
       }))
     } catch (e) {
       console.error('Failed to save settings to localStorage', e)
     }
-  }, [user, playMode, sortMode, dictionarySourceFilter, selectedFilters, showOnlyFavorites])
+  }, [user, playMode, sortMode, dictionarySourceFilter, selectedFilters, showOnlyFavorites, searchOptions, searchHistory])
+
+  // Меню расширенного поиска закрывается по клику вне и по Escape
+  useEffect(() => {
+    if (!showSearchOptions) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (searchWrapperRef.current && !searchWrapperRef.current.contains(e.target as Node)) {
+        setShowSearchOptions(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowSearchOptions(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showSearchOptions])
 
   useEffect(() => {
     if (!user) return
@@ -548,70 +608,73 @@ export default function Home({ user, onLogout, onUserUpdate }) {
     return map
   }, [categories])
 
-  const indexedWords = useMemo(() => {
-    return (words as any[]).map((w) => {
-      let categoryIds: string[] = []
-      if (Array.isArray(w.category)) {
-        categoryIds = w.category.map((v: any) => String(v)).filter(Boolean)
-      } else if (typeof w.category === 'string' && w.category.trim().length > 0) {
-        const mapped = categoryNameToId.get(w.category.trim().toLowerCase())
-        if (mapped) categoryIds = [mapped]
-      }
-      const haystack = [
-        w.word,
-        w.transcription,
-        w.translation,
-        w.example,
-        w.example2,
-        w.transcription2,
-        w.audio,
-        w.audio2,
-      ]
-        .filter((v) => v != null && v !== '')
-        .join('\n')
-        .toLowerCase()
-      return { w, categoryIds, haystack }
-    })
-  }, [words, categoryNameToId])
+  const indexedWords = useMemo(() => indexWords(words, categoryNameToId), [words, categoryNameToId])
+  const hasQuery = deferredSearchTerm.trim().length > 0
 
-  const filtered = useMemo(() => {
-    const term = deferredSearchTerm.trim().toLowerCase()
+  const matchedWords = useMemo(() => {
     const selected = new Set((selectedFilters as any[]).map((v) => String(v)))
-    const result = indexedWords
-      .filter(({ w, haystack, categoryIds }) => {
+    return indexedWords
+      .filter((entry) => {
+        const w = entry.word
         if (hasSharedDictionaryAccess && dictionarySourceFilter !== 'all') {
           const expectedSource = dictionarySourceFilter === 'shared' ? 'shared' : 'personal'
           if ((w as any).__dictionarySource !== expectedSource) return false
         }
-        if (term && !haystack.includes(term)) return false
         if (selected.size > 0) {
-          if (categoryIds.length === 0) return false
+          if (entry.categoryIds.length === 0) return false
           let intersects = false
-          for (const id of categoryIds) {
+          for (const id of entry.categoryIds) {
             if (selected.has(String(id))) { intersects = true; break }
           }
           if (!intersects) return false
         }
+        if (searchOptions.onlyWithAudio) {
+          const fields = searchOptions.ignoreYo ? entry.fields : entry.fieldsExactYo
+          if (!fields.audio.trim()) return false
+        }
+        if (showOnlyFavorites && !favorites.has(String(w.id))) return false
         return true
       })
-      .map(({ w }) => w)
-      .sort((a: any, b: any) => {
-        if (sortMode === 'order') return 0
-        const key = sortMode === 'runes' ? 'word' : 'translation'
-        return String(a[key] || '').localeCompare(String(b[key] || ''), 'ru')
-      })
-      .filter((item: any) => {
-        if (!showOnlyFavorites) return true
-        return favorites.has(String(item.id))
-      })
-    return result
-  }, [indexedWords, deferredSearchTerm, hasSharedDictionaryAccess, dictionarySourceFilter, selectedFilters, sortMode, showOnlyFavorites, favorites])
+      .map(entry => ({
+        entry,
+        score: hasQuery ? scoreDictionaryWord(entry, deferredSearchTerm, searchOptions) : 1,
+      }))
+      .filter(({ score }) => score > 0)
+  }, [indexedWords, deferredSearchTerm, hasQuery, hasSharedDictionaryAccess, dictionarySourceFilter, selectedFilters, favorites, showOnlyFavorites, searchOptions])
+
+  const filtered = useMemo(() => {
+    if (sortMode === 'relevance' && hasQuery) {
+      return [...matchedWords].sort((a, b) => b.score - a.score).map(({ entry }) => entry.word)
+    }
+    const result = matchedWords.map(({ entry }) => entry.word)
+    if (sortMode === 'order') return result
+    const key = sortMode === 'runes' ? 'word' : 'translation'
+    return result.sort((a: any, b: any) => String(a[key] || '').localeCompare(String(b[key] || ''), 'ru'))
+  }, [matchedWords, sortMode, hasQuery])
+
+  const highlightOptions = useMemo(() => ({
+    mode: searchOptions.mode,
+    wholeWords: searchOptions.wholeWords,
+    ignoreYo: searchOptions.ignoreYo,
+  }), [searchOptions.mode, searchOptions.wholeWords, searchOptions.ignoreYo])
+
+  const updateSearchOption = <K extends keyof SearchOptions>(key: K, value: SearchOptions[K]) =>
+    setSearchOptions(prev => ({ ...prev, [key]: value }))
+
+  const addSearchHistory = (term: string) => {
+    const query = term.trim()
+    if (!query) return
+    setSearchHistory(prev =>
+      [query, ...prev.filter(item => item.toLowerCase() !== query.toLowerCase())].slice(0, 8))
+  }
+
+  const resetSearchOptions = () => setSearchOptions({ ...DEFAULT_SEARCH_OPTIONS })
 
   useEffect(() => {
     const el = resultsRef.current
     if (el) el.scrollTop = 0
     setScrollTop(0)
-  }, [deferredSearchTerm, dictionarySourceFilter, selectedFilters, sortMode, showOnlyFavorites, viewMode])
+  }, [deferredSearchTerm, dictionarySourceFilter, selectedFilters, sortMode, showOnlyFavorites, searchOptions, viewMode])
 
   useEffect(() => {
     const el = resultsRef.current
@@ -1000,6 +1063,16 @@ export default function Home({ user, onLogout, onUserUpdate }) {
                 />
                 Руны
               </label>
+              <label className="mode-label" title="Сначала точные совпадения и совпадения в слове">
+                <input
+                  type="radio"
+                  name="sortMode"
+                  value="relevance"
+                  checked={sortMode === 'relevance'}
+                  onChange={() => setSortMode('relevance')}
+                />
+                совпадение
+              </label>
             </div>
             {hasSharedDictionaryAccess && (
               <div className="dictionary-source-mode">
@@ -1041,15 +1114,26 @@ export default function Home({ user, onLogout, onUserUpdate }) {
                 <span className="filter-label">Фильтр</span>
                 {selectedFilters.length > 0 && <span className="filter-badge" aria-hidden>{selectedFilters.length}</span>}
               </button>
-              <div className="search-wrapper" style={{flex: 1}}>
+              <div className="search-wrapper" style={{flex: 1}} ref={searchWrapperRef}>
                 <input
                   type="text"
                   placeholder="Поиск по словарю..."
                   aria-label="Поиск по словарю"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') addSearchHistory(searchTerm) }}
                   className={`search-input ${runicSearchMode ? 'runic-input' : ''}`}
                 />
+                <button
+                  type="button"
+                  className={`search-options-btn ${showSearchOptions ? 'active' : ''}`}
+                  onClick={() => setShowSearchOptions(v => !v)}
+                  aria-label="Расширенный поиск"
+                  aria-expanded={showSearchOptions}
+                  title="Расширенный поиск: поля, логика слов, ё/е, аудио, история"
+                >
+                  ⚙
+                </button>
                 {searchTerm && (
                   <button
                     className="search-clear-btn"
@@ -1059,6 +1143,102 @@ export default function Home({ user, onLogout, onUserUpdate }) {
                   >
                     ❌
                   </button>
+                )}
+                {showSearchOptions && (
+                  <div className="search-options-panel" role="dialog" aria-label="Расширенный поиск">
+                    <div className="search-options-group">
+                      <div className="search-options-title">Искать в</div>
+                      <div className="search-options-chips" role="group" aria-label="Область поиска">
+                        {SCOPE_OPTIONS.map(({ value, label }) => (
+                          <button
+                            key={value}
+                            type="button"
+                            className={`search-option-chip ${searchOptions.scope === value ? 'active' : ''}`}
+                            aria-pressed={searchOptions.scope === value}
+                            onClick={() => updateSearchOption('scope', value)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="search-options-group">
+                      <div className="search-options-title">Несколько слов</div>
+                      <div className="search-options-chips" role="group" aria-label="Режим поиска">
+                        {MODE_OPTIONS.map(({ value, label, title }) => (
+                          <button
+                            key={value}
+                            type="button"
+                            title={title}
+                            className={`search-option-chip ${searchOptions.mode === value ? 'active' : ''}`}
+                            aria-pressed={searchOptions.mode === value}
+                            onClick={() => updateSearchOption('mode', value)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="search-options-checks">
+                      <label className="search-option-check">
+                        <input
+                          type="checkbox"
+                          checked={searchOptions.wholeWords}
+                          onChange={(e) => updateSearchOption('wholeWords', e.target.checked)}
+                        />
+                        Целые слова
+                      </label>
+                      <label className="search-option-check">
+                        <input
+                          type="checkbox"
+                          checked={searchOptions.ignoreYo}
+                          onChange={(e) => updateSearchOption('ignoreYo', e.target.checked)}
+                        />
+                        Не различать ё/е
+                      </label>
+                      <label className="search-option-check">
+                        <input
+                          type="checkbox"
+                          checked={searchOptions.onlyWithAudio}
+                          onChange={(e) => updateSearchOption('onlyWithAudio', e.target.checked)}
+                        />
+                        Только с аудио
+                      </label>
+                    </div>
+                    {searchHistory.length > 0 && (
+                      <div className="search-options-group">
+                        <div className="search-options-title">
+                          Недавние запросы
+                          <button
+                            type="button"
+                            className="search-history-clear"
+                            onClick={() => setSearchHistory([])}
+                          >
+                            Очистить
+                          </button>
+                        </div>
+                        <div className="search-history-list">
+                          {searchHistory.map(q => (
+                            <button
+                              key={q}
+                              type="button"
+                              className="search-history-chip"
+                              title={`Повторить запрос «${q}»`}
+                              onClick={() => { setSearchTerm(q); setShowSearchOptions(false) }}
+                            >
+                              {q}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <div className="search-options-footer">
+                      <span className="search-options-hint">Enter — сохранить в историю</span>
+                      <button type="button" className="search-options-reset" onClick={resetSearchOptions}>
+                        Сбросить настройки
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             </div>
@@ -1152,6 +1332,34 @@ export default function Home({ user, onLogout, onUserUpdate }) {
             </div>
           )}
 
+          {(hasQuery || searchOptions.onlyWithAudio) && (
+            <div className="search-summary" role="status" aria-live="polite">
+              <span className="search-summary-count">Найдено: {filtered.length} из {words.length}</span>
+              {searchOptions.scope !== 'all' && (
+                <span className="search-summary-tag">{SCOPE_OPTIONS.find(o => o.value === searchOptions.scope)?.label}</span>
+              )}
+              {searchOptions.mode !== 'all' && hasQuery && (
+                <span className="search-summary-tag">{MODE_OPTIONS.find(o => o.value === searchOptions.mode)?.label}</span>
+              )}
+              {searchOptions.wholeWords && <span className="search-summary-tag">целые слова</span>}
+              {!searchOptions.ignoreYo && <span className="search-summary-tag">ё ≠ е</span>}
+              {searchOptions.onlyWithAudio && <span className="search-summary-tag">с аудио</span>}
+              <button
+                type="button"
+                className="search-summary-reset"
+                onClick={() => {
+                  setSearchTerm('')
+                  clearFilters()
+                  setShowOnlyFavorites(false)
+                  setDictionarySourceFilter('all')
+                  resetSearchOptions()
+                }}
+              >
+                Сбросить всё
+              </button>
+            </div>
+          )}
+
           <div className="results" ref={resultsRef}>
             {filtered.length > 0 ? (
               <>
@@ -1162,6 +1370,7 @@ export default function Home({ user, onLogout, onUserUpdate }) {
                     item={item}
                     categories={categories}
                     searchTerm={deferredSearchTerm}
+                    highlightOptions={highlightOptions}
                     isFavorite={favorites.has(String(item.id))}
                     onToggleFavorite={() => toggleFavorite(item.id)}
                     onPlayAudio={audio.handleSingleAudio}
@@ -1185,7 +1394,7 @@ export default function Home({ user, onLogout, onUserUpdate }) {
                 {(searchTerm || selectedFilters.length > 0 || showOnlyFavorites) && (
                   <button
                     className="state-reset-btn"
-                    onClick={() => { setSearchTerm(''); clearFilters(); setShowOnlyFavorites(false) }}
+                    onClick={() => { setSearchTerm(''); clearFilters(); setShowOnlyFavorites(false); resetSearchOptions() }}
                   >
                     Сбросить поиск и фильтры
                   </button>

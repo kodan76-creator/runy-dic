@@ -2,13 +2,23 @@
 // Карточка слова на главном экране пользователя
 import '../App.css'
 import { categoryLabel } from '../api/categories'
-import { highlightSearch as highlight } from '../utils/highlightSearch'
+import { highlightSearch as highlight, type HighlightOptions } from '../utils/highlightSearch'
 
 const getDictionarySourceLabel = (item) => (
   item.__dictionarySource === 'shared' ? 'Общий словарь' : 'Личный словарь'
 )
 
-export default function WordCard({ item, categories, isFavorite, onToggleFavorite, onPlayAudio, onScrollTop, searchTerm = '' }) {
+export default function WordCard({ item, categories, isFavorite, onToggleFavorite, onPlayAudio, onScrollTop, searchTerm = '', highlightOptions }: {
+  item: any
+  categories: any
+  isFavorite: boolean
+  onToggleFavorite: () => void
+  onPlayAudio: (audio: string, isPersonal: boolean) => void
+  onScrollTop: () => void
+  searchTerm?: string
+  highlightOptions?: HighlightOptions
+}) {
+  const mark = (value: unknown) => highlight(value, searchTerm, highlightOptions as HighlightOptions | undefined)
   const renderCategory = (category) => {
     const values = Array.isArray(category) ? category : [category]
     const label = values
@@ -40,17 +50,17 @@ export default function WordCard({ item, categories, isFavorite, onToggleFavorit
         </button>
       )}
       <div className="word-row">
-        <h3 className="word">{highlight(item.word, searchTerm)}</h3>
-        {item.transcription && <span className="transcription">[{highlight(item.transcription, searchTerm)}]</span>}
+        <h3 className="word">{mark(item.word)}</h3>
+        {item.transcription && <span className="transcription">[{mark(item.transcription)}]</span>}
       </div>
-      <p className="translation">{highlight(item.translation, searchTerm)}</p>
+      <p className="translation">{mark(item.translation)}</p>
       {renderCategory(item.category)}
       {(item.example || item.example2 || item.transcription2) && (
         <div className="examples">
-          {item.example && <span className="example">{highlight(item.example, searchTerm)}</span>}
+          {item.example && <span className="example">{mark(item.example)}</span>}
           {item.example && item.example2 && <span className="dash"> — </span>}
-          {item.example2 && <span className="example2">{highlight(item.example2, searchTerm)}</span>}
-          {item.transcription2 && <span className="transcription2">[{highlight(item.transcription2, searchTerm)}]</span>}
+          {item.example2 && <span className="example2">{mark(item.example2)}</span>}
+          {item.transcription2 && <span className="transcription2">[{mark(item.transcription2)}]</span>}
         </div>
       )}
       {item.audio2 && (
